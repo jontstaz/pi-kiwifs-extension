@@ -3,8 +3,9 @@
  *
  * All calls go over HTTP to the KiwiFS server configured in the extension
  * config (default http://192.168.0.66:3333).
+ *
+ * Types derived from actual API responses (not docs).
  */
-import type * as http from "node:http";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -16,11 +17,37 @@ export interface KiwiFSConfig {
   timeout?: number;
 }
 
+export interface FileResult {
+  content: string;
+  etag?: string;
+  path: string;
+}
+
+export interface WriteResult {
+  path: string;
+  etag: string;
+}
+
+// Tree: single root node with nested children
+export interface TreeNode {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size?: number;
+  children?: TreeNode[];
+}
+
+// Search: {results: [{path, matches, score, snippet}]}
+export interface SearchMatch {
+  line: number;
+  text: string;
+}
+
 export interface SearchResult {
   path: string;
-  matches: { line: number; text: string }[];
+  matches: SearchMatch[];
   score: number;
-  snippet?: string;
+  snippet: string;
 }
 
 export interface SearchResponse {
@@ -30,14 +57,7 @@ export interface SearchResponse {
   results: SearchResult[];
 }
 
-export interface TreeNode {
-  path: string;
-  name: string;
-  isDir: boolean;
-  size?: number;
-  children?: TreeNode[];
-}
-
+// Peek: {path, title, snippet, word_count, frontmatter, headings, links_in, links_out}
 export interface PeekResult {
   path: string;
   title: string;
@@ -49,6 +69,7 @@ export interface PeekResult {
   links_out: string[];
 }
 
+// Section: {path, heading, level, content, line_start, line_end}
 export interface SectionResult {
   path: string;
   heading: string;
@@ -58,22 +79,31 @@ export interface SectionResult {
   line_end: number;
 }
 
+// Backlinks: {path, backlinks: [{path, count}]}
+export interface BacklinkEntry {
+  path: string;
+  count: number;
+}
+
 export interface BacklinksResult {
   path: string;
-  backlinks: { path: string; count: number }[];
+  backlinks: BacklinkEntry[];
 }
 
-export interface FileResult {
-  content: string;
-  etag?: string;
-  path?: string;
+// TOC: array of heading entries
+export interface TocEntry {
+  level: number;
+  text: string;
+  slug: string;
 }
 
-export interface WriteResult {
-  etag: string;
-  path: string;
+// Graph: {nodes, edges}
+export interface GraphResult {
+  nodes: Array<{ id: string; title: string; group: string }>;
+  edges: Array<{ source: string; target: string }>;
 }
 
+// Analytics: nested health + coverage
 export interface AnalyticsResult {
   total_pages: number;
   total_words: number;
@@ -89,8 +119,24 @@ export interface AnalyticsResult {
     pages_without_links: number;
     avg_links_per_page: number;
   };
+  top_updated: Array<{ path: string; updated_at: string }>;
+  engagement?: {
+    total_views: number;
+    top_viewed: Array<{ path: string; count: number }>;
+  };
 }
 
+// Health check per page
+export interface HealthCheckResult {
+  path: string;
+  word_count: number;
+  link_count: number;
+  backlink_count: number;
+  days_since_update: number;
+  issues: Array<{ type: string; message: string }>;
+}
+
+// Context: {playbook, schema, index, rules}
 export interface ContextResult {
   index: string;
   playbook: string;
@@ -108,7 +154,6 @@ export class KiwiFSClient {
   private timeout: number;
 
   constructor(config: KiwiFSConfig) {
-    // Strip trailing slash
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
     this.actor = config.actor ?? "agent:pi";
     this.timeout = config.timeout ?? 15_000;
@@ -118,49 +163,59 @@ export class KiwiFSClient {
   // Core operations
   // -----------------------------------------------------------------------
 
-  /** Read a file's content. */
-  async read(path: string, ifNotEtag?: string): Promise<FileResult> {
+  /** Read a file — returns raw markdown content + etag from ETag header. */
+  async read(path: string): Promise<FileResult> {
     const params = new URLSearchParams({ path });
-    if (ifNotEtag) params.set("if_not_etag", ifNotEtag);
-    return this.get<FileResult>(`/api/kiwi/file?${params}`);
+    const res = await this.rawFetch(
+      `${this.baseUrl}/api/kiwi/file?${params}`,
+      { method: "GET" }
+    );
+    this.assertOk(res);
+    const content = await res.text();
+    const etag = res.headers.get("ETag")?.replace(/"/g, "") ?? undefined;
+    return { content, etag, path };
   }
 
   /** Write (create or overwrite) a file. */
   async write(
     path: string,
     content: string,
-    options?: { actor?: string; provenance?: string }
+    options?: { actor?: string; provenance?: string; ifMatch?: string }
   ): Promise<WriteResult> {
     const params = new URLSearchParams({ path });
     const headers: Record<string, string> = {
       "Content-Type": "text/markdown; charset=utf-8",
       "X-Actor": options?.actor ?? this.actor,
     };
-    if (options?.provenance) {
-      headers["X-Provenance"] = options.provenance;
-    }
-    return this.put<WriteResult>(`/api/kiwi/file?${params}`, content, headers);
+    if (options?.provenance) headers["X-Provenance"] = options.provenance;
+    if (options?.ifMatch) headers["If-Match"] = `"${options.ifMatch}"`;
+    const res = await this.rawFetch(
+      `${this.baseUrl}/api/kiwi/file?${params}`,
+      { method: "PUT", body: content, headers }
+    );
+    return this.json<WriteResult>(res);
   }
 
   /** Append content to a file. */
   async append(
     path: string,
     content: string,
-    options?: { actor?: string }
+    options?: { separator?: string; actor?: string }
   ): Promise<WriteResult> {
     const params = new URLSearchParams({ path });
+    if (options?.separator) params.set("separator", options.separator);
     const headers: Record<string, string> = {
-      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Type": "text/markdown; charset=utf-8",
       "X-Actor": options?.actor ?? this.actor,
     };
-    return this.post<WriteResult>(
-      `/api/kiwi/append?${params}`,
-      content,
-      headers
+    const res = await this.rawFetch(
+      `${this.baseUrl}/api/kiwi/file/append?${params}`,
+      { method: "POST", body: content, headers }
     );
+    return this.json<WriteResult>(res);
   }
 
-  /** Search the knowledge base. */
+  /** Search (BM25). Returns {results: [...]}. */
   async search(
     query: string,
     options?: { limit?: number; offset?: number }
@@ -171,13 +226,13 @@ export class KiwiFSClient {
     return this.get<SearchResponse>(`/api/kiwi/search?${params}`);
   }
 
-  /** Get the file tree. */
+  /** Get the file tree. Single root node with nested children. */
   async tree(path?: string): Promise<TreeNode> {
     const params = path ? `?path=${encodeURIComponent(path)}` : "";
     return this.get<TreeNode>(`/api/kiwi/tree${params}`);
   }
 
-  /** Peek at a file — title, snippet, headings, links (no full content). */
+  /** Peek at a file — metadata without full content. */
   async peek(path: string): Promise<PeekResult> {
     return this.get<PeekResult>(
       `/api/kiwi/peek?path=${encodeURIComponent(path)}`
@@ -190,6 +245,13 @@ export class KiwiFSClient {
     return this.get<SectionResult>(`/api/kiwi/section?${params}`);
   }
 
+  /** Get table of contents (heading outline) for a file. */
+  async toc(path: string): Promise<TocEntry[]> {
+    return this.get<TocEntry[]>(
+      `/api/kiwi/toc?path=${encodeURIComponent(path)}`
+    );
+  }
+
   /** Get backlinks for a file. */
   async backlinks(path: string): Promise<BacklinksResult> {
     return this.get<BacklinksResult>(
@@ -197,9 +259,21 @@ export class KiwiFSClient {
     );
   }
 
-  /** Get analytics / health report. */
+  /** Get the full wiki-link knowledge graph. */
+  async graph(): Promise<GraphResult> {
+    return this.get<GraphResult>("/api/kiwi/graph");
+  }
+
+  /** Get analytics / health overview. */
   async analytics(): Promise<AnalyticsResult> {
     return this.get<AnalyticsResult>("/api/kiwi/analytics");
+  }
+
+  /** Per-page health check. */
+  async healthCheck(path: string): Promise<HealthCheckResult> {
+    return this.get<HealthCheckResult>(
+      `/api/kiwi/health-check?path=${encodeURIComponent(path)}`
+    );
   }
 
   /** Get full agent context (playbook + schema + index + rules). */
@@ -232,30 +306,29 @@ export class KiwiFSClient {
   ): Promise<WriteResult> {
     const path = `pages/${slug}.md`;
 
-    // Build frontmatter
     const fm: Record<string, unknown> = {};
     if (options?.title) fm.title = options.title;
     if (options?.description) fm.description = options.description;
     if (options?.tags?.length) fm.tags = options.tags;
     if (options?.status) fm.status = options.status;
 
-    const fmStr = Object.keys(fm).length > 0
-      ? "---\n" +
-        Object.entries(fm)
-          .map(([k, v]) => {
-            if (Array.isArray(v)) return `${k}: [${v.join(", ")}]`;
-            if (typeof v === "string") return `${k}: "${v}"`;
-            return `${k}: ${v}`;
-          })
-          .join("\n") +
-        "\n---\n\n"
-      : "";
+    const fmStr =
+      Object.keys(fm).length > 0
+        ? "---\n" +
+          Object.entries(fm)
+            .map(([k, v]) => {
+              if (Array.isArray(v)) return `${k}: [${v.join(", ")}]`;
+              if (typeof v === "string") return `${k}: "${v}"`;
+              return `${k}: ${v}`;
+            })
+            .join("\n") +
+          "\n---\n\n"
+        : "";
 
     const result = await this.write(path, fmStr + content, {
       actor: options?.actor,
     });
 
-    // Log it
     const title = options?.title ?? slug;
     await this.log(`Wrote [[${path}|${title}]]`);
 
@@ -273,14 +346,9 @@ export class KiwiFSClient {
       actor?: string;
     }
   ): Promise<WriteResult> {
-    const slug = `${episodeId}`;
-    const path = `episodes/${slug}.md`;
+    const path = `episodes/${episodeId}.md`;
 
-    const fm = [
-      "---",
-      `memory_kind: episodic`,
-      `episode_id: ${episodeId}`,
-    ];
+    const fm = ["---", `memory_kind: episodic`, `episode_id: ${episodeId}`];
     if (options?.sessionId) fm.push(`session_id: ${options.sessionId}`);
     if (options?.tags?.length)
       fm.push(`tags: [${options.tags.join(", ")}]`);
@@ -301,44 +369,13 @@ export class KiwiFSClient {
   // -----------------------------------------------------------------------
 
   private async get<T>(urlPath: string): Promise<T> {
-    const url = `${this.baseUrl}${urlPath}`;
-    const res = await this.fetch(url, { method: "GET" });
-    return this.json<T>(res);
-  }
-
-  private async post<T>(
-    urlPath: string,
-    body: string,
-    headers?: Record<string, string>
-  ): Promise<T> {
-    const url = `${this.baseUrl}${urlPath}`;
-    const res = await this.fetch(url, {
-      method: "POST",
-      body,
-      headers: {
-        ...headers,
-      },
+    const res = await this.rawFetch(`${this.baseUrl}${urlPath}`, {
+      method: "GET",
     });
     return this.json<T>(res);
   }
 
-  private async put<T>(
-    urlPath: string,
-    body: string,
-    headers?: Record<string, string>
-  ): Promise<T> {
-    const url = `${this.baseUrl}${urlPath}`;
-    const res = await this.fetch(url, {
-      method: "PUT",
-      body,
-      headers: {
-        ...headers,
-      },
-    });
-    return this.json<T>(res);
-  }
-
-  private async fetch(
+  private async rawFetch(
     url: string,
     init: { method: string; body?: string; headers?: Record<string, string> }
   ): Promise<Response> {
@@ -346,15 +383,20 @@ export class KiwiFSClient {
     const timer = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const res = await fetch(url, {
+      return await fetch(url, {
         method: init.method,
         body: init.body,
         headers: init.headers,
         signal: controller.signal,
       });
-      return res;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  private assertOk(res: Response): void {
+    if (!res.ok) {
+      throw new Error(`KiwiFS ${res.status} ${res.statusText}`);
     }
   }
 

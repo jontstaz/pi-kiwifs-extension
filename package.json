@@ -15,11 +15,15 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=0.1.0"
   },
-  "piExtension": {
-    "displayName": "KiwiFS",
-    "description": "Full KiwiFS knowledge base integration — read, write, search, peek, graph navigation, analytics, and automatic session logging."
+  "pi": {
+    "extensions": ["./dist/index.js"]
   },
   "dependencies": {
     "@sinclair/typebox": "^0.34.49"
-  }
+  },
+  "trustedDependencies": [
+    "@google/genai",
+    "koffi",
+    "protobufjs"
+  ]
 }

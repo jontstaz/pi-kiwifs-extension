@@ -5,12 +5,12 @@
  * integration with the Pi coding agent.
  *
  * Install:
- *   Copy this directory to ~/.pi/agent/extensions/pi-kiwifs-extension/
+ *   Symlink this directory to ~/.pi/agent/extensions/pi-kiwifs-extension/
  *   Or: pi -e /path/to/pi-kiwifs-extension/dist/index.js
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { KiwiFSClient } from "./api.js";
-import { createTools } from "./tools.js";
+import { createTools, type ToolDef } from "./tools.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -51,13 +51,17 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
   const toolList = Object.values(tools);
 
   for (const tool of toolList) {
-    pi.registerTool({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const def: any = {
       name: tool.name,
       label: tool.label,
       description: tool.description,
       parameters: tool.parameters,
       execute: tool.execute,
-    });
+    };
+    if (tool.promptSnippet) def.promptSnippet = tool.promptSnippet;
+    if (tool.promptGuidelines) def.promptGuidelines = tool.promptGuidelines;
+    pi.registerTool(def);
   }
 
   // -----------------------------------------------------------------------
@@ -79,17 +83,19 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
       return filtered.map((a) => ({ value: a, label: a }));
     },
     handler: async (args: string, ctx) => {
-      const action = args.trim().split(/\s+/)[0] ?? "status";
+      const parts = args.trim().split(/\s+/);
+      const action = parts[0] ?? "status";
 
       switch (action) {
         case "status": {
           try {
-            const tree = await client.tree();
-            const pageCount = countFiles(tree, "pages/");
-            const epCount = countFiles(tree, "episodes/");
+            const root = await client.tree();
+            const pageCount = countByPrefix(root, "pages/");
+            const epCount = countByPrefix(root, "episodes/");
+            const total = countFiles(root);
             ctx.ui.notify(
               `🥝 KiwiFS connected to ${config.baseUrl}\n` +
-                `Pages: ${pageCount} · Episodes: ${epCount} · Total files: ${countFiles(tree)}`,
+                `Pages: ${pageCount} · Episodes: ${epCount} · Total files: ${total}`,
               "info"
             );
           } catch (err) {
@@ -107,11 +113,11 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
             ctx.ui.notify("Usage: /kiwi search <query>", "info");
             break;
           }
-          const results = await client.search(query, { limit: 5 });
-          if (results.results.length === 0) {
+          const resp = await client.search(query, { limit: 5 });
+          if (resp.results.length === 0) {
             ctx.ui.notify(`No results for "${query}"`, "info");
           } else {
-            const lines = results.results
+            const lines = resp.results
               .slice(0, 5)
               .map(
                 (r, i) =>
@@ -127,35 +133,55 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
         }
 
         case "tree": {
-          const tree = await client.tree();
-          pi.sendMessage({
-            customType: "kiwi-tree",
-            content: formatTreeText(tree),
-            display: true,
-          });
+          try {
+            const root = await client.tree();
+            pi.sendMessage({
+              customType: "kiwi-tree",
+              content: formatTreeText(root, 0),
+              display: true,
+            });
+          } catch (err) {
+            ctx.ui.notify(
+              `Failed: ${err instanceof Error ? err.message : err}`,
+              "error"
+            );
+          }
           break;
         }
 
         case "analytics": {
-          const a = await client.analytics();
-          pi.sendMessage({
-            customType: "kiwi-analytics",
-            content:
-              `📊 ${a.total_pages} pages · ${a.total_words.toLocaleString()} words\n` +
-              `Orphans: ${a.health.orphans.count} · Broken links: ${a.health.broken_links.count} · ` +
-              `No frontmatter: ${a.health.no_frontmatter.count}`,
-            display: true,
-          });
+          try {
+            const a = await client.analytics();
+            pi.sendMessage({
+              customType: "kiwi-analytics",
+              content:
+                `📊 ${a.total_pages} pages · ${a.total_words.toLocaleString()} words · Coverage: ${a.coverage.avg_links_per_page.toFixed(1)} avg links\n` +
+                `Orphans: ${a.health.orphans.count} · Broken: ${a.health.broken_links.count} · Stale: ${a.health.stale.count}`,
+              display: true,
+            });
+          } catch (err) {
+            ctx.ui.notify(
+              `Failed: ${err instanceof Error ? err.message : err}`,
+              "error"
+            );
+          }
           break;
         }
 
         case "context": {
-          const c = await client.context();
-          pi.sendMessage({
-            customType: "kiwi-context",
-            content: `Loaded KiwiFS context (${c.schema.length + c.index.length + c.playbook.length} chars)`,
-            display: true,
-          });
+          try {
+            const c = await client.context();
+            pi.sendMessage({
+              customType: "kiwi-context",
+              content: `Loaded KiwiFS context (${c.schema.length + c.index.length + c.playbook.length + c.rules.length} chars)`,
+              display: true,
+            });
+          } catch (err) {
+            ctx.ui.notify(
+              `Failed: ${err instanceof Error ? err.message : err}`,
+              "error"
+            );
+          }
           break;
         }
 
@@ -174,8 +200,9 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
               "/kiwi help       — This message",
               "",
               "LLM Tools: kiwi_read, kiwi_write, kiwi_search, kiwi_append,",
-              "kiwi_tree, kiwi_peek, kiwi_section, kiwi_backlinks,",
-              "kiwi_context, kiwi_analytics, kiwi_write_page, kiwi_remember",
+              "kiwi_tree, kiwi_peek, kiwi_section, kiwi_toc,",
+              "kiwi_backlinks, kiwi_graph, kiwi_context, kiwi_analytics,",
+              "kiwi_health_check, kiwi_write_page, kiwi_remember",
               "",
               `Server: ${config.baseUrl}`,
               `Actor: ${config.actor}`,
@@ -218,19 +245,18 @@ export default function kiwiFSExtension(pi: ExtensionAPI) {
     if (!sessionLogged) {
       sessionLogged = true;
       const date = new Date().toISOString().slice(0, 10);
-      await client.append(
-        "log.md",
-        `\n- ${date}: Pi agent session started`
-      ).catch(() => {
-        // Non-critical — don't block if server is down
-      });
+      await client
+        .append("log.md", `\n- ${date}: Pi agent session started`)
+        .catch(() => {
+          // Non-critical — don't block if server is down
+        });
     }
   });
 }
 
 // ---------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------
+// Helpers — tree is a single root node with children[]
+// ---------------------------------------------------------------------------
 
 interface TreeNode {
   path: string;
@@ -240,35 +266,42 @@ interface TreeNode {
   children?: TreeNode[];
 }
 
-function countFiles(node: TreeNode, prefix?: string): number {
-  // If filtering by prefix, only count nodes under that path
-  if (prefix) {
-    if (!node.isDir) {
-      return node.path.startsWith(prefix) ? 1 : 0;
-    }
-    let total = 0;
-    for (const child of node.children ?? []) {
-      total += countFiles(child, prefix);
-    }
-    return total;
-  }
-
-  if (!node.isDir) return 1;
-
+function countFiles(node: TreeNode): number {
   let total = 0;
+  if (!node.isDir) {
+    total = 1;
+  }
   for (const child of node.children ?? []) {
-    total += countFiles(child, prefix);
+    total += countFiles(child);
   }
   return total;
 }
 
-function formatTreeText(node: TreeNode, depth = 0): string {
+function countByPrefix(node: TreeNode, prefix: string): number {
+  let total = 0;
+  if (!node.isDir && node.path.startsWith(prefix)) {
+    total = 1;
+  }
+  for (const child of node.children ?? []) {
+    total += countByPrefix(child, prefix);
+  }
+  return total;
+}
+
+function formatTreeText(node: TreeNode, depth: number): string {
   const indent = "  ".repeat(depth);
   const suffix = node.isDir ? "/" : "";
-  const size = !node.isDir && node.size ? ` (${node.size}B)` : "";
+  const size =
+    !node.isDir && node.size ? ` (${formatBytes(node.size)})` : "";
   let out = `${indent}${node.name}${suffix}${size}\n`;
   for (const child of node.children ?? []) {
     out += formatTreeText(child, depth + 1);
   }
   return out;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
