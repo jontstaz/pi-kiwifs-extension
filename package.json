@@ -1,0 +1,25 @@
+{
+  "name": "pi-kiwifs-extension",
+  "version": "1.0.0",
+  "description": "KiwiFS knowledge base integration for Pi coding agent",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.1.0"
+  },
+  "piExtension": {
+    "displayName": "KiwiFS",
+    "description": "Full KiwiFS knowledge base integration — read, write, search, peek, graph navigation, analytics, and automatic session logging."
+  },
+  "dependencies": {
+    "@sinclair/typebox": "^0.34.49"
+  }
+}
